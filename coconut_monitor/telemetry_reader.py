@@ -84,20 +84,26 @@ class TelemetryReaderThread(QThread):
         if msg is not None and hasattr(msg, "latitude") and hasattr(msg, "longitude"):
             lat = getattr(msg, "latitude", None)
             lon = getattr(msg, "longitude", None)
-            if lat and lon:
+            if lat is not None and lon is not None:
                 altitude = getattr(msg, "altitude", None) or 0.0
                 return TelemetryFix(
                     timestamp=time.time(), lat=float(lat), lon=float(lon), altitude_m=float(altitude)
                 )
 
-        # Fallback: compact JSON format {"lat": f, "lon": f, "alt": f}.
+        # Fallback: compact JSON format
+        # {"lat": f, "lon": f, "alt": f, "heading": f (optional, degrees from
+        # true north, clockwise)}. "heading" is expected to come from a
+        # compass/magnetometer on the drone-side ground station firmware;
+        # omit it (or send null) if no compass is wired up yet.
         try:
             data = json.loads(line)
+            heading = data.get("heading")
             return TelemetryFix(
                 timestamp=time.time(),
                 lat=float(data["lat"]),
                 lon=float(data["lon"]),
                 altitude_m=float(data.get("alt", 0.0)),
+                heading_deg=float(heading) if heading is not None else None,
             )
         except (json.JSONDecodeError, KeyError, TypeError, ValueError):
             return None

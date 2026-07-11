@@ -29,6 +29,12 @@ class MapWidget(QWidget):
         self._markers.append((lat, lon, track_id))
         self.update()
 
+    def clear(self) -> None:
+        """Reset drone position and markers for a fresh session."""
+        self._drone_pos = None
+        self._markers = []
+        self.update()
+
     # ------------------------------------------------------------------
     def _all_points(self) -> List[Tuple[float, float]]:
         points = [(lat, lon) for lat, lon, _ in self._markers]

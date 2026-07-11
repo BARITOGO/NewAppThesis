@@ -138,8 +138,22 @@ class MainWindow(QMainWindow):
         if self._session_active:
             return
 
+        # Rebuild the engine and clear all per-session state so a new session
+        # never inherits tracks, counts, or geotags left over from a
+        # previous Start/Stop cycle.
+        self.engine = self._build_engine(self.config)
+        if not self.engine.model_loaded:
+            QMessageBox.warning(
+                self,
+                "Model Load Failed",
+                "The tree-crown detection model could not be loaded. "
+                "Detection will be disabled for this session; check the "
+                "model path in Settings.",
+            )
         self.logger_ = SessionLogger(self.config.output_dir)
         self._last_categories = {}
+        self._plotted_geotags = set()
+        self.map_widget.clear()
 
         self._video_thread = VideoCaptureThread(self.config.rtmp_url, self.config.target_fps)
         self._video_thread.frame_ready.connect(self._on_frame_ready)
@@ -208,7 +222,7 @@ class MainWindow(QMainWindow):
         self.video_widget.update_frame(annotated)
         self.stats_panel.update(stats)
         self._update_fps()
-        self._log_category_changes()
+        self._log_category_changes(fix)
 
     def _on_fix_ready(self, fix) -> None:
         self.sync.push_fix(fix)
@@ -253,11 +267,17 @@ class MainWindow(QMainWindow):
                 fps = (len(self._fps_samples) - 1) / span
                 self.fps_label.setText(f"FPS: {fps:.1f}")
 
-    def _log_category_changes(self) -> None:
+    def _log_category_changes(self, fix) -> None:
+        """Log a track event whenever its category first changes/confirms.
+
+        Passes the live GPS fix synced to the current frame so MID/LOW
+        events (which have no track-level geotag) still record the drone's
+        actual position at logging time instead of always logging None.
+        """
         for track in self.engine._tracks.values():  # noqa: SLF001 - internal read for logging
             previous = self._last_categories.get(track.track_id)
             if previous != track.category:
-                self.logger_.log_track(track, track_telemetry_for(track))
+                self.logger_.log_track(track, fix)
                 self._last_categories[track.track_id] = track.category
 
     def open_settings(self) -> None:
@@ -287,18 +307,3 @@ class MainWindow(QMainWindow):
         if self._session_active:
             self.stop_session()
         event.accept()
-
-
-def track_telemetry_for(track):
-    """Best-effort telemetry lookup placeholder for logging call sites.
-
-    The current `TreeTrack` geotag (if any) is used as the position; live
-    telemetry association happens in `StreamingEngine` at classification time.
-    """
-    if track.geotag is None:
-        return None
-
-    from streaming_engine import TelemetryFix
-
-    lat, lon = track.geotag
-    return TelemetryFix(timestamp=0.0, lat=lat, lon=lon, altitude_m=track.geotag_altitude_m or 0.0)
