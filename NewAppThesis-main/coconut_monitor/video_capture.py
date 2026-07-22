@@ -92,3 +92,4 @@ class VideoCaptureThread(QThread):
     def stop(self) -> None:
         """Signal the run loop to exit cleanly."""
         self._stop_event.set()
+
