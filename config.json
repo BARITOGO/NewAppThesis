@@ -1,0 +1,15 @@
+{
+  "rtmp_url": "rtmp://localhost:1935/live/drone",
+  "serial_port": "COM3",
+  "serial_baud": 9600,
+  "tree_model_path": "C:/Users/Arjeric Mark/Downloads/NewAppThesis-main/NewAppThesis-main/models/best.pt",
+  "tree_conf": 0.35,
+  "min_crown_px": 90,
+  "vote_window": 8,
+  "high_threshold": 0.6,
+  "mid_threshold": 0.25,
+  "output_dir": "sessions",
+  "target_fps": 30,
+  "max_fix_age_s": 2.0,
+  "max_frame_width": 960
+}

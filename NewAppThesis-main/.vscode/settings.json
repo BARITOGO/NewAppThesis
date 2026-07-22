@@ -1,0 +1,3 @@
+{
+    "python.defaultInterpreterPath": "${workspaceFolder}\\coconut_monitor\\.venv\\Scripts\\python.exe"
+}
