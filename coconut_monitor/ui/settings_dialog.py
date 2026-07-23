@@ -61,7 +61,11 @@ class SettingsDialog(QDialog):
         form = QFormLayout(widget)
 
         self.rtmp_edit = QLineEdit(config.rtmp_url)
-        form.addRow("RTMP URL:", self.rtmp_edit)
+        self.rtmp_edit.setToolTip(
+            "rtmp://... for a drone stream, or a local camera index (e.g. 0) "
+            "/ 'webcam:0' to test with a webcam."
+        )
+        form.addRow("RTMP URL / Camera Index:", self.rtmp_edit)
 
         self.port_combo = QComboBox()
         self.port_combo.setEditable(True)
@@ -166,8 +170,12 @@ class SettingsDialog(QDialog):
     # ------------------------------------------------------------------
     def _validate(self) -> list[str]:
         errors = []
-        if not self.rtmp_edit.text().strip().startswith("rtmp://"):
-            errors.append("RTMP URL must start with rtmp://")
+        rtmp_value = self.rtmp_edit.text().strip()
+        is_camera_index = rtmp_value.isdigit() or rtmp_value.lower().startswith("webcam:")
+        if not is_camera_index and not rtmp_value.startswith("rtmp://"):
+            errors.append(
+                "RTMP URL must start with rtmp://, or be a camera index (e.g. 0) for local testing."
+            )
         if self.high_threshold_spin.value() <= self.mid_threshold_spin.value():
             errors.append("HIGH threshold must be greater than MID threshold.")
 

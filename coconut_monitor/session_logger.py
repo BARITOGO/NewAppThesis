@@ -6,15 +6,23 @@ import csv
 import json
 from datetime import datetime
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import IO, Dict, List, Optional
 
 from streaming_engine import TelemetryFix, TreeTrack
 
+_FIELDNAMES = [
+    "track_id", "category", "lat", "lon",
+    "altitude_m", "frames_seen", "timestamp",
+]
+
 
 class SessionLogger:
-    """Logs detection events for a single session and exports them on demand."""
+    """Logs detection events for a single session and exports them on demand.
 
-    _FIELDNAMES = ["track_id", "category", "lat", "lon", "altitude_m", "frames_seen", "timestamp"]
+    CSV rows are written incrementally to disk on every ``log_track`` call so
+    that a crash mid-session never loses accumulated detections.  The in-memory
+    ``_events`` list is kept in parallel for GeoJSON / summary-JSON access.
+    """
 
     def __init__(self, output_dir: str | Path):
         self.output_dir = Path(output_dir)
@@ -26,37 +34,32 @@ class SessionLogger:
 
         self._events: List[Dict] = []
 
-        # Write the CSV incrementally (header now, one row per event as it
-        # happens) so a crash mid-session doesn't lose all detection data —
-        # previously the CSV was only written once, at export_csv() time.
+        # Open the CSV immediately and write the header so each log_track call
+        # can append a row without needing to buffer events in memory first.
         self._csv_path = self.session_dir / "detections.csv"
-        with self._csv_path.open("w", newline="", encoding="utf-8") as f:
-            csv.DictWriter(f, fieldnames=self._FIELDNAMES).writeheader()
+        self._csv_file: IO = self._csv_path.open("w", newline="", encoding="utf-8")
+        self._csv_writer = csv.DictWriter(self._csv_file, fieldnames=_FIELDNAMES)
+        self._csv_writer.writeheader()
+        self._csv_file.flush()
 
+    # ------------------------------------------------------------------
     def log_track(self, track: TreeTrack, telemetry: Optional[TelemetryFix]) -> None:
-        """Record a track event, typically when its category first changes/confirms.
+        """Record a track event and immediately persist it to disk.
 
         Position priority:
-        - HIGH-risk tracks: use ``track.geotag`` (projected tree ground position)
-          when available, falling back to raw drone GPS only if geotagging has
-          not yet fired (e.g. telemetry was absent at confirmation time).
-        - MID / LOW tracks: use the drone's current GPS position from telemetry,
-          since these tracks are not individually geotagged.
-
-        This ensures the CSV and GeoJSON reflect where the tree actually is
-        rather than where the drone happened to be overhead.
+        - HIGH / MID tracks: use ``track.geotag`` (projected tree ground
+          position from the camera model) when available.
+        - LOW tracks: use the live drone GPS from ``telemetry``.
         """
-        if track.category == "HIGH" and track.geotag is not None:
-            # Projected tree ground position — more accurate than drone GPS.
+        if track.category in ("HIGH", "MID") and track.geotag is not None:
             lat, lon = track.geotag
             alt = track.geotag_altitude_m
         else:
-            # Drone position at logging time (best available for MID/LOW).
             lat = telemetry.lat if telemetry else None
             lon = telemetry.lon if telemetry else None
             alt = telemetry.altitude_m if telemetry else None
 
-        event = {
+        row = {
             "track_id": track.track_id,
             "category": track.category,
             "lat": lat,
@@ -65,32 +68,49 @@ class SessionLogger:
             "frames_seen": track.frames_seen,
             "timestamp": datetime.now().isoformat(),
         }
-        self._events.append(event)
-        with self._csv_path.open("a", newline="", encoding="utf-8") as f:
-            csv.DictWriter(f, fieldnames=self._FIELDNAMES).writerow(event)
+        self._events.append(row)
 
+        # Write to disk immediately — survives a crash at any point.
+        try:
+            self._csv_writer.writerow(row)
+            self._csv_file.flush()
+        except (ValueError, OSError):
+            # File already closed (e.g. export_csv was called first).
+            pass
+
+    # ------------------------------------------------------------------
     def export_csv(self) -> Path:
-        """Return the CSV path (already fully written incrementally by log_track)."""
+        """Flush and close the incremental CSV file, then return its path."""
+        try:
+            self._csv_file.flush()
+            self._csv_file.close()
+        except (ValueError, OSError):
+            pass
         return self._csv_path
 
     def export_geojson(self, summary: dict) -> Path:
+        """Write a GeoJSON FeatureCollection of all geotagged HIGH and MID trees."""
         path = self.session_dir / "detections.geojson"
         features = []
-        for geotag in summary.get("high_risk_geotags", []):
-            features.append(
-                {
-                    "type": "Feature",
-                    "geometry": {
-                        "type": "Point",
-                        "coordinates": [geotag["lon"], geotag["lat"]],
-                    },
-                    "properties": {
-                        "track_id": geotag["track_id"],
-                        "altitude_m": geotag["altitude_m"],
-                        "category": "HIGH",
-                    },
-                }
-            )
+
+        for category_key in ("high_risk_geotags", "mid_risk_geotags"):
+            for geotag in summary.get(category_key, []):
+                if geotag.get("lat") is None or geotag.get("lon") is None:
+                    continue
+                features.append(
+                    {
+                        "type": "Feature",
+                        "geometry": {
+                            "type": "Point",
+                            "coordinates": [geotag["lon"], geotag["lat"]],
+                        },
+                        "properties": {
+                            "track_id": geotag["track_id"],
+                            "altitude_m": geotag["altitude_m"],
+                            "category": geotag["category"],
+                        },
+                    }
+                )
 
         feature_collection = {"type": "FeatureCollection", "features": features}
         with path.open("w", encoding="utf-8") as f:
@@ -102,3 +122,11 @@ class SessionLogger:
         with path.open("w", encoding="utf-8") as f:
             json.dump(summary, f, indent=2)
         return path
+
+    def __del__(self) -> None:
+        """Safety net: close the CSV file if the logger is garbage-collected."""
+        try:
+            if hasattr(self, "_csv_file") and not self._csv_file.closed:
+                self._csv_file.close()
+        except Exception:  # noqa: BLE001
+            pass

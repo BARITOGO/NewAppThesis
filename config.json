@@ -1,8 +1,8 @@
 {
-  "rtmp_url": "rtmp://127.0.0.1:1935/live/drone",
+  "rtmp_url": "0",
   "serial_port": "COM3",
   "serial_baud": 115200,
-  "tree_model_path": "D:/Code Related Things/try1/TestApp/best.pt",
+  "tree_model_path": "C:/Users/Izakael/Downloads/best.pt",
   "tree_conf": 0.45,
   "min_crown_px": 90,
   "vote_window": 8,

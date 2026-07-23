@@ -82,12 +82,15 @@ class MapWidget(QWidget):
         bounds = (min_lat, max_lat, min_lon, max_lon)
         margin = 20.0
 
-        # HIGH-risk markers.
+        # HIGH-risk markers, each labeled with its track ID.
         painter.setBrush(QBrush(QColor("#ff2222")))
         painter.setPen(Qt.PenStyle.NoPen)
-        for lat, lon, _ in self._markers:
+        for lat, lon, track_id in self._markers:
             x, y = self._project(lat, lon, bounds, margin)
             painter.drawEllipse(QRectF(x - 4, y - 4, 8, 8))
+            painter.setPen(QPen(QColor("#ff8888")))
+            painter.drawText(int(x + 7), int(y + 4), f"#{track_id}")
+            painter.setPen(Qt.PenStyle.NoPen)
 
         # Drone marker.
         if self._drone_pos is not None:

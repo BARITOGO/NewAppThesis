@@ -138,18 +138,22 @@ class MainWindow(QMainWindow):
         if self._session_active:
             return
 
-        # Rebuild the engine and clear all per-session state so a new session
-        # never inherits tracks, counts, or geotags left over from a
-        # previous Start/Stop cycle.
+        # Rebuild engine and sync buffer fresh for every session so that
+        # tracks, geotags, counts, and GPS history from the previous session
+        # never bleed into the new one.  Also picks up any config changes the
+        # user made in Settings between sessions.
         self.engine = self._build_engine(self.config)
+        self.sync = FrameGPSSync(max_fix_age_s=self.config.max_fix_age_s)
+
         if not self.engine.model_loaded:
             QMessageBox.warning(
                 self,
-                "Model Load Failed",
-                "The tree-crown detection model could not be loaded. "
-                "Detection will be disabled for this session; check the "
-                "model path in Settings.",
+                "Model Not Found",
+                f"Tree crown model could not be loaded from:\n"
+                f"{self.config.tree_model_path}\n\n"
+                "Detection will be disabled until a valid path is set in Settings.",
             )
+
         self.logger_ = SessionLogger(self.config.output_dir)
         self._last_categories = {}
         self._plotted_geotags = set()
@@ -240,7 +244,10 @@ class MainWindow(QMainWindow):
             self._plotted_geotags = set()
         if key not in self._plotted_geotags and track.geotag is not None:
             lat, lon = track.geotag
-            self.map_widget.add_high_risk_marker(lat, lon, track.track_id)
+            if track.category == "HIGH":
+                self.map_widget.add_high_risk_marker(lat, lon, track.track_id)
+            elif track.category == "MID":
+                self.map_widget.add_mid_risk_marker(lat, lon, track.track_id)
             self._plotted_geotags.add(key)
 
     def _on_stream_error(self, msg: str) -> None:
@@ -268,13 +275,15 @@ class MainWindow(QMainWindow):
                 self.fps_label.setText(f"FPS: {fps:.1f}")
 
     def _log_category_changes(self, fix) -> None:
-        """Log a track event whenever its category first changes/confirms.
+        """Log any tracks whose category changed this frame.
 
-        Passes the live GPS fix synced to the current frame so MID/LOW
-        events (which have no track-level geotag) still record the drone's
-        actual position at logging time instead of always logging None.
+        ``fix`` is the TelemetryFix synced to the current frame — used as the
+        position for LOW-risk tracks (which have no projected geotag).  HIGH
+        and MID tracks use ``track.geotag`` inside SessionLogger, so the value
+        of ``fix`` for those is only used as a fallback when geotagging hasn't
+        fired yet (e.g. telemetry was momentarily absent).
         """
-        for track in self.engine._tracks.values():  # noqa: SLF001 - internal read for logging
+        for track in self.engine._tracks.values():  # noqa: SLF001
             previous = self._last_categories.get(track.track_id)
             if previous != track.category:
                 self.logger_.log_track(track, fix)
@@ -307,3 +316,6 @@ class MainWindow(QMainWindow):
         if self._session_active:
             self.stop_session()
         event.accept()
+
+
+

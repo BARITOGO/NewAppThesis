@@ -34,12 +34,25 @@ class VideoCaptureThread(QThread):
         self._cap: cv2.VideoCapture | None = None
 
     def run(self) -> None:
-        logger.debug("Opening RTMP stream: %s", self.rtmp_url)
-        self._cap = cv2.VideoCapture(self.rtmp_url, cv2.CAP_FFMPEG)
+        # Allow a plain integer (e.g. "0") or "webcam:0" to open a local
+        # camera instead of an RTMP stream, for quick local model testing.
+        source = self.rtmp_url.strip()
+        camera_index: int | None = None
+        if source.lower().startswith("webcam:"):
+            camera_index = int(source.split(":", 1)[1])
+        elif source.isdigit():
+            camera_index = int(source)
+
+        if camera_index is not None:
+            logger.debug("Opening local camera index: %s", camera_index)
+            self._cap = cv2.VideoCapture(camera_index, cv2.CAP_DSHOW)
+        else:
+            logger.debug("Opening RTMP stream: %s", self.rtmp_url)
+            self._cap = cv2.VideoCapture(self.rtmp_url, cv2.CAP_FFMPEG)
         self._cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
 
         if not self._cap.isOpened():
-            msg = f"Could not open RTMP stream: {self.rtmp_url}"
+            msg = f"Could not open video source: {self.rtmp_url}"
             logger.warning(msg)
             self.stream_error.emit(msg)
             return

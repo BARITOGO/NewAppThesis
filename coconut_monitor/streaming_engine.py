@@ -194,64 +194,78 @@ def project_bbox_to_ground(
     Uses a pinhole camera model with a flat-Earth approximation.
     Expected accuracy: ±2–5 m at 30–80 m AGL for a nadir-pointing camera.
 
-    The bbox pixel coordinates **must** be expressed in the same space as
-    frame_w / frame_h — i.e. the *processed* (possibly downscaled) frame,
-    not the original 4K stream. StreamingEngine always passes annotated frame
-    dimensions, so this is handled automatically.
+    Coordinate system
+    -----------------
+    For a DJI nadir camera the image top aligns with the drone's nose:
+      +cx_off (pixel right of centre) = drone's RIGHT
+      +cy_off (pixel below centre)    = drone's REAR  (y grows downward in
+                                        OpenCV; top = forward = nose)
+
+    When ``heading_deg`` is supplied (0° = North, 90° = East), the drone-
+    relative (right, forward) offsets are rotated into true geographic
+    (east, north) before converting to lat/lon.  Without a heading the
+    projection assumes the drone faces north — acceptable as a fallback but
+    will produce directional errors proportional to the actual yaw angle.
 
     Args:
-        drone_lat:   Drone GPS latitude at the moment of detection (degrees).
-        drone_lon:   Drone GPS longitude at the moment of detection (degrees).
-        altitude_m:  Drone altitude above ground level (metres).
-        bbox_cx_px:  Bounding-box centre x in the processed frame (pixels).
-        bbox_cy_px:  Bounding-box centre y in the processed frame (pixels).
-        frame_w:     Width of the processed frame in pixels.
-        frame_h:     Height of the processed frame in pixels.
-        heading_deg: Drone compass heading in degrees, clockwise from true
-            north (0 = north, 90 = east). If None, the drone is assumed to
-            be facing north (legacy behaviour) — only accurate when the
-            aircraft actually flies/faces north.
+        drone_lat:    Drone GPS latitude (degrees).
+        drone_lon:    Drone GPS longitude (degrees).
+        altitude_m:   Drone altitude AGL (metres).
+        bbox_cx_px:   Bounding-box centre x in the *processed* frame (px).
+        bbox_cy_px:   Bounding-box centre y in the *processed* frame (px).
+        frame_w:      Processed frame width (px).  Must match bbox space.
+        frame_h:      Processed frame height (px). Must match bbox space.
+        heading_deg:  Compass heading of the drone (degrees, true north = 0).
+                      Pass ``None`` (default) until the compass module is
+                      wired in — falls back to north-facing behaviour.
 
     Returns:
-        (tree_lat, tree_lon) — approximate WGS-84 ground position of the
-        detected tree crown centre.
+        (tree_lat, tree_lon) — approximate WGS-84 ground position.
     """
     if altitude_m <= 0:
-        # Cannot project without a positive altitude; return drone position
-        # as a safe fallback so the caller always gets a valid coordinate.
         return drone_lat, drone_lon
 
-    R = 6_371_000.0  # Earth radius in metres
+    R = 6_371_000.0
 
-    # Focal length in pixels derived from the known HFOV and frame width.
+    # Focal length in pixels from HFOV and frame width.
     f_px = (frame_w / 2.0) / math.tan(math.radians(_HFOV_DEG / 2.0))
 
-    # Pixel offset from the image centre.
-    # +cx_off → right of drone; +cy_off → behind drone (OpenCV convention).
+    # Pixel offsets from image centre → drone-relative ground offsets.
     cx_off = bbox_cx_px - (frame_w / 2.0)
     cy_off = bbox_cy_px - (frame_h / 2.0)
 
-    # Angular offset from the optical axis (nadir) in radians.
-    theta_x = math.atan(cx_off / f_px)   # drone-right positive
-    theta_y = math.atan(cy_off / f_px)   # drone-behind positive
+    # Drone-frame metric offsets (metres).
+    # right_m  > 0 → object is to the drone's right.
+    # forward_m > 0 → object is ahead of the drone's nose.
+    right_m   =  altitude_m * math.tan(math.atan(cx_off  / f_px))
+    forward_m = -altitude_m * math.tan(math.atan(cy_off  / f_px))
+    # Negative on forward_m because cy grows downward in OpenCV but the
+    # drone's nose is at the top of the image (positive = up = forward).
 
-    # Ground offset in metres, in the drone's own right/behind axes.
-    right_m  = altitude_m * math.tan(theta_x)
-    behind_m = altitude_m * math.tan(theta_y)
+    if heading_deg is not None:
+        # Rotate drone-frame (right, forward) → geographic (east, north).
+        #
+        # Rotation matrix for a clockwise heading angle h from north:
+        #   east  =  right * cos(h) + forward * sin(h)
+        #   north = -right * sin(h) + forward * cos(h)
+        #
+        # Verification (heading = 0° / north):
+        #   east = right,  north = forward  ✓
+        # Verification (heading = 90° / east):
+        #   east = forward, north = -right
+        #   (drone's right points south when facing east)  ✓
+        h = math.radians(heading_deg)
+        delta_east  =  right_m * math.cos(h) + forward_m * math.sin(h)
+        delta_north = -right_m * math.sin(h) + forward_m * math.cos(h)
+    else:
+        # No heading available — assume drone faces north.
+        # right → east, forward → north (same as heading = 0° above).
+        delta_east  = right_m
+        delta_north = forward_m
 
-    # Rotate the local (right, behind) offsets into true (east, south) offsets
-    # using the drone's compass heading. heading_deg=None (or 0) reproduces
-    # the original north-facing-only behaviour.
-    theta = math.radians(heading_deg or 0.0)
-    delta_east  = right_m * math.cos(theta) - behind_m * math.sin(theta)
-    delta_south = right_m * math.sin(theta) + behind_m * math.cos(theta)
-
-    # Convert metric offsets to lat/lon deltas.
-    # South offset decreases latitude, hence the negation.
-    delta_lat = math.degrees(-delta_south / R)
-    delta_lon = math.degrees(
-        delta_east / (R * math.cos(math.radians(drone_lat)))
-    )
+    # Convert metric east/north offsets to lat/lon deltas.
+    delta_lat = math.degrees(delta_north / R)
+    delta_lon = math.degrees(delta_east  / (R * math.cos(math.radians(drone_lat))))
 
     return drone_lat + delta_lat, drone_lon + delta_lon
 
@@ -290,10 +304,9 @@ class TelemetryFix:
     lat: float
     lon: float
     altitude_m: float
-    # Compass heading in degrees, clockwise from true north. None when the
-    # telemetry source doesn't provide a compass reading (e.g. no
-    # magnetometer wired up yet); ground projection then falls back to
-    # assuming the drone faces north.
+    # Compass heading in degrees (0° = North, 90° = East, 180° = South,
+    # 270° = West).  Optional until the compass module is wired into the
+    # ESP32 firmware; when None the projection falls back to north-facing.
     heading_deg: Optional[float] = None
 
 
@@ -332,7 +345,11 @@ class StreamingEngine:
         self.stats = SessionStats()
         self._tracks: Dict[int, TreeTrack] = {}
         self._next_track_id = 1
-        self._high_risk_geotags: Dict[int, Dict] = {}
+        # Keyed by track_id. Stores geotag entries for HIGH and MID tracks.
+        # HIGH-only entries are also mirrored into _high_risk_positions for
+        # the HUD DIST metric (distance to nearest HIGH-risk tree).
+        self._confirmed_geotags: Dict[int, Dict] = {}
+        self._high_risk_positions: list = []  # (lat, lon) pairs, HIGH only
 
         self._tree_model = _DetectionModel(config.tree_model_path)
         if not self._tree_model.is_loaded:
@@ -340,7 +357,7 @@ class StreamingEngine:
 
     @property
     def model_loaded(self) -> bool:
-        """Whether the tree-crown detection model loaded successfully."""
+        """True if the tree crown YOLO model loaded successfully."""
         return self._tree_model.is_loaded
 
     # ------------------------------------------------------------------
@@ -456,14 +473,18 @@ class StreamingEngine:
         frame_w: int,
         frame_h: int,
     ) -> None:
-        """Geotag a newly confirmed HIGH-risk track using camera ground projection.
+        """Geotag a newly confirmed HIGH or MID-risk track using ground projection.
 
-        Fires once per track (guarded by _high_risk_geotags).  The stored
+        Fires once per track (guarded by _confirmed_geotags).  The stored
         lat/lon is the *projected tree position* (bounding-box centre ray
         intersected with the ground plane), not the drone's own GPS position.
-        This gives a meaningfully more accurate geotag for field use.
+
+        HIGH-risk geotags are additionally stored in _high_risk_positions so
+        the HUD DIST metric (nearest HIGH-risk tree) remains HIGH-only.
         """
-        if track.category != "HIGH" or track.track_id in self._high_risk_geotags:
+        if track.category not in ("HIGH", "MID"):
+            return
+        if track.track_id in self._confirmed_geotags:
             return
         if telemetry is None:
             return
@@ -480,24 +501,30 @@ class StreamingEngine:
             bbox_cy_px=cy_px,
             frame_w=frame_w,
             frame_h=frame_h,
-            heading_deg=telemetry.heading_deg,
+            heading_deg=telemetry.heading_deg,  # None until compass module wired
         )
 
         track.geotag = (tree_lat, tree_lon)
         track.geotag_altitude_m = telemetry.altitude_m
-        self._high_risk_geotags[track.track_id] = {
+        self._confirmed_geotags[track.track_id] = {
             "track_id": track.track_id,
+            "category": track.category,
             "lat": tree_lat,
             "lon": tree_lon,
             "altitude_m": telemetry.altitude_m,
         }
-        self.stats.peak_altitude_high_m = max(
-            self.stats.peak_altitude_high_m, telemetry.altitude_m
-        )
+
+        if track.category == "HIGH":
+            self._high_risk_positions.append((tree_lat, tree_lon))
+            self.stats.peak_altitude_high_m = max(
+                self.stats.peak_altitude_high_m, telemetry.altitude_m
+            )
+
         logger.debug(
-            "Geotagged track %d as HIGH RISK: drone=(%.6f, %.6f) → "
+            "Geotagged track %d as %s: drone=(%.6f, %.6f) → "
             "tree=(%.6f, %.6f) alt=%.1fm",
             track.track_id,
+            track.category,
             telemetry.lat, telemetry.lon,
             tree_lat, tree_lon,
             telemetry.altitude_m,
@@ -562,11 +589,12 @@ class StreamingEngine:
             y += 26
 
     def _nearest_high_risk_distance(self, telemetry: TelemetryFix) -> Optional[float]:
-        if not self._high_risk_geotags:
+        """Distance in metres to the nearest geotagged HIGH-risk tree."""
+        if not self._high_risk_positions:
             return None
         distances = [
-            haversine_m(telemetry.lat, telemetry.lon, g["lat"], g["lon"])
-            for g in self._high_risk_geotags.values()
+            haversine_m(telemetry.lat, telemetry.lon, lat, lon)
+            for lat, lon in self._high_risk_positions
         ]
         return min(distances) if distances else None
 
@@ -620,8 +648,15 @@ class StreamingEngine:
 
     def export_session_summary(self) -> dict:
         """Return a summary dict describing the full session so far."""
+        high_geotags = [
+            g for g in self._confirmed_geotags.values() if g["category"] == "HIGH"
+        ]
+        mid_geotags = [
+            g for g in self._confirmed_geotags.values() if g["category"] == "MID"
+        ]
         return {
             "total_trees": self.stats.total,
             "counts": dict(self.stats.counts),
-            "high_risk_geotags": list(self._high_risk_geotags.values()),
+            "high_risk_geotags": high_geotags,
+            "mid_risk_geotags": mid_geotags,
         }
