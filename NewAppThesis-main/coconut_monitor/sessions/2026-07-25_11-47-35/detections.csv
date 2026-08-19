@@ -1,0 +1,4 @@
+track_id,category,lat,lon,altitude_m,frames_seen,timestamp
+1,LOW,,,,1,2026-07-25T11:47:38.474736
+2,LOW,,,,1,2026-07-25T11:47:45.250740
+3,MID,,,,1,2026-07-25T11:47:55.736820
